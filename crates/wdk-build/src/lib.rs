@@ -2446,6 +2446,28 @@ mod tests {
         }
 
         #[test]
+        fn wfp_wdm_and_kmdf_link_fwpkclnt_netio_and_ndis() {
+            for driver_config in [DriverConfig::Wdm, DriverConfig::Kmdf(KmdfConfig::new())] {
+                let config = config_for("x86_64", driver_config);
+
+                // `ndis` exports the `ndis/nblapi.h` routines (e.g.
+                // `NdisGetDataBuffer`) that the `wfp` subset generates bindings
+                // for, so dropping it leaves those bindings unresolvable at
+                // link time.
+                assert_eq!(
+                    lib_names(&config.libraries(ApiSubset::Wfp)),
+                    ["fwpkclnt", "netio", "ndis"]
+                );
+                assert!(
+                    config
+                        .bindgen_library_link_raw_lines(ApiSubset::Wfp)
+                        .is_some_and(|raw_lines| raw_lines.contains(r#"name = "ndis""#)),
+                    "wfp raw lines should link ndis"
+                );
+            }
+        }
+
+        #[test]
         fn libraries_non_contributing_subsets_are_empty() {
             let config = config_for("x86_64", DriverConfig::Kmdf(KmdfConfig::new()));
 
