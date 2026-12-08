@@ -34,8 +34,10 @@
 //! - **Unresolved** — the kernel is older. The flags are mapped to a
 //!   `_POOL_TYPE` (`POOL_FLAG_PAGED` → `PagedPool`, `POOL_FLAG_NON_PAGED` →
 //!   `NonPagedPoolNx`, `POOL_FLAG_NON_PAGED_EXECUTE` → `NonPagedPool`) and the
-//!   block is allocated through `ExAllocatePoolWithTag`. The returned memory is
-//!   then zeroed with `RtlZeroMemory` unless `POOL_FLAG_UNINITIALIZED` is set —
+//!   block is allocated through `ExAllocatePoolWithTag`. Those three flags are
+//!   mutually exclusive, and a request that sets more than one of them gets
+//!   null instead of a pool chosen by precedence. The returned memory is then
+//!   zeroed with `RtlZeroMemory` unless `POOL_FLAG_UNINITIALIZED` is set —
 //!   matching `ExAllocatePool2`'s own zero-by-default contract
 //!   (`10.0.26100.0/km/wdm.h:9906-9925`).
 //!
@@ -84,6 +86,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::{
     constants::{
         POOL_FLAG_CACHE_ALIGNED,
+        POOL_FLAG_NON_PAGED,
         POOL_FLAG_NON_PAGED_EXECUTE,
         POOL_FLAG_PAGED,
         POOL_FLAG_RAISE_ON_FAILURE,
@@ -257,14 +260,21 @@ fn resolve() -> usize {
     resolved
 }
 
-/// Maps `POOL_FLAGS` to a `_POOL_TYPE` for the fallback path.
+/// The flags that say which pool an allocation comes from. A request names
+/// at most one of them.
+const POOL_SELECTOR_FLAGS: POOL_FLAGS =
+    POOL_FLAG_PAGED | POOL_FLAG_NON_PAGED | POOL_FLAG_NON_PAGED_EXECUTE;
+
+/// Maps `POOL_FLAGS` to a `_POOL_TYPE` for the fallback path, or `None` when
+/// the flags name more than one pool.
 ///
 /// Extracted so the mapping is one place to read and one place to change.
-/// The precedence — paged first, then executable, then NX non-paged — is the
-/// one the WDK header follows in its own `#if` cascade: `POOL_FLAG_PAGED` is
-/// documented as mutually exclusive with the non-paged flags, and
-/// `POOL_FLAG_NON_PAGED_EXECUTE` is what an intentional caller specifies
-/// when they want the executable bit.
+/// `POOL_FLAG_PAGED`, `POOL_FLAG_NON_PAGED` and `POOL_FLAG_NON_PAGED_EXECUTE`
+/// are mutually exclusive. They are required flags, and `ExAllocatePool2`
+/// fails a request whose required flags it cannot satisfy
+/// (`10.0.28000.0/km/wdm.h:26226-26227`), so a request that sets two of them
+/// is refused here as well rather than resolved by a precedence of this
+/// function's own choosing.
 ///
 /// The only optional refinement is special pool, which changes no observable
 /// contract for the down-level fallback. `POOL_FLAG_RAISE_ON_FAILURE` is
@@ -274,7 +284,11 @@ fn resolve() -> usize {
 /// lost, so they are what this function preserves. Requests that set the
 /// cache-aligned, quota-charged, or session-pool flags are rejected by the
 /// caller before reaching this function.
-const fn pool_type_from_flags(flags: POOL_FLAGS) -> POOL_TYPE {
+const fn pool_type_from_flags(flags: POOL_FLAGS) -> Option<POOL_TYPE> {
+    if (flags & POOL_SELECTOR_FLAGS).count_ones() > 1 {
+        return None;
+    }
+
     let pool_type = if flags & POOL_FLAG_PAGED != 0 {
         PAGED_POOL
     } else if flags & POOL_FLAG_NON_PAGED_EXECUTE != 0 {
@@ -292,9 +306,21 @@ const fn pool_type_from_flags(flags: POOL_FLAGS) -> POOL_TYPE {
     };
 
     if flags & POOL_FLAG_RAISE_ON_FAILURE != 0 {
-        pool_type | POOL_RAISE_IF_ALLOCATION_FAILURE
+        Some(pool_type | POOL_RAISE_IF_ALLOCATION_FAILURE)
     } else {
-        pool_type
+        Some(pool_type)
+    }
+}
+
+/// Whether [`pool_type_from_flags`] maps `flags` to exactly `expected`.
+///
+/// `Option`'s `==` is not usable in a `const` context, so the assertions
+/// below go through this.
+const fn maps_to(flags: POOL_FLAGS, expected: Option<POOL_TYPE>) -> bool {
+    match (pool_type_from_flags(flags), expected) {
+        (Some(actual), Some(expected)) => actual == expected,
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -305,18 +331,30 @@ const fn pool_type_from_flags(flags: POOL_FLAGS) -> POOL_TYPE {
 /// binary.
 const _: () = {
     // The three pool-type flag paths, evaluated against known constants.
-    assert!(pool_type_from_flags(POOL_FLAG_PAGED) == PAGED_POOL);
-    assert!(pool_type_from_flags(POOL_FLAG_NON_PAGED_EXECUTE) == NON_PAGED_POOL);
+    assert!(maps_to(POOL_FLAG_PAGED, Some(PAGED_POOL)));
+    assert!(maps_to(POOL_FLAG_NON_PAGED, Some(NON_PAGED_POOL_NX)));
+    assert!(maps_to(POOL_FLAG_NON_PAGED_EXECUTE, Some(NON_PAGED_POOL)));
     // No pool-type bits — the fall-through path.
-    assert!(pool_type_from_flags(0) == NON_PAGED_POOL_NX);
-    // Paged wins over executable, matching the WDK's own mutual-exclusion
-    // documentation.
-    assert!(pool_type_from_flags(POOL_FLAG_PAGED | POOL_FLAG_NON_PAGED_EXECUTE) == PAGED_POOL);
+    assert!(maps_to(0, Some(NON_PAGED_POOL_NX)));
+    // The selectors are mutually exclusive: every combination of two or more
+    // is refused, whichever ones they are.
+    assert!(maps_to(POOL_FLAG_PAGED | POOL_FLAG_NON_PAGED, None));
+    assert!(maps_to(POOL_FLAG_PAGED | POOL_FLAG_NON_PAGED_EXECUTE, None));
+    assert!(maps_to(
+        POOL_FLAG_NON_PAGED | POOL_FLAG_NON_PAGED_EXECUTE,
+        None
+    ));
+    assert!(maps_to(POOL_SELECTOR_FLAGS, None));
+    // A conflict is still a conflict with other flags present.
+    assert!(maps_to(
+        POOL_FLAG_PAGED | POOL_FLAG_NON_PAGED | POOL_FLAG_RAISE_ON_FAILURE,
+        None
+    ));
     // Raise-on-failure ORs the legacy modifier into the pool type.
-    assert!(
-        pool_type_from_flags(POOL_FLAG_PAGED | POOL_FLAG_RAISE_ON_FAILURE)
-            == PAGED_POOL | POOL_RAISE_IF_ALLOCATION_FAILURE
-    );
+    assert!(maps_to(
+        POOL_FLAG_PAGED | POOL_FLAG_RAISE_ON_FAILURE,
+        Some(PAGED_POOL | POOL_RAISE_IF_ALLOCATION_FAILURE)
+    ));
 };
 
 /// Allocates a block of kernel pool memory.
@@ -374,7 +412,8 @@ pub unsafe extern "C" fn ExAllocatePool2(
     //
     // `ExAllocatePoolWithTag` cannot honour the cache-aligned, quota-charged,
     // or session-pool requests, so those are rejected rather than silently
-    // returning memory that does not match the caller's contract.
+    // returning memory that does not match the caller's contract. A request
+    // that names more than one pool is rejected the same way.
     // `pool_type_from_flags` already folds `POOL_FLAG_RAISE_ON_FAILURE` into
     // the pool type via the legacy `POOL_RAISE_IF_ALLOCATION_FAILURE` modifier,
     // so the raise-on-failure contract survives the fallback; only special pool
@@ -385,7 +424,9 @@ pub unsafe extern "C" fn ExAllocatePool2(
         return core::ptr::null_mut();
     }
 
-    let pool_type = pool_type_from_flags(Flags);
+    let Some(pool_type) = pool_type_from_flags(Flags) else {
+        return core::ptr::null_mut();
+    };
 
     // SAFETY: `ExAllocatePoolWithTag`'s IRQL contract is a superset of
     // `ExAllocatePool2`'s (paged pool: APC_LEVEL, non-paged: DISPATCH_LEVEL),

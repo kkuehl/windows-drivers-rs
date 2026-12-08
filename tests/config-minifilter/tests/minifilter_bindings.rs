@@ -630,42 +630,85 @@ mod tests {
 
     /// FILE_RENAME_INFO and FILE_LINK_INFO structures are passed in
     /// IRP_MJ_SET_INFORMATION operations for rename and hard-link
-    /// operations. These are defined in ntifs.h but used in kernel-mode
-    /// minifilters, so they must be manually added to wdk-sys.
+    /// operations. They are aliases of the FILE_RENAME_INFORMATION and
+    /// FILE_LINK_INFORMATION that bindgen generates from ntifs.h, so they
+    /// carry the header's ReplaceIfExists/Flags union: the `Ex` information
+    /// classes read all four bytes of `Flags`, not just `ReplaceIfExists`.
     #[test]
     const fn file_rename_link_info_structures_exist() {
-        use wdk_sys::{BOOLEAN, FILE_LINK_INFO, FILE_RENAME_INFO, HANDLE, ULONG, WCHAR};
+        use core::mem::offset_of;
 
-        // Validate structures exist and have expected fields
-        const _FILE_RENAME_FIELDS: fn(FILE_RENAME_INFO) -> (BOOLEAN, HANDLE, ULONG, [WCHAR; 1]) =
-            |info| {
-                (
-                    info.ReplaceIfExists,
-                    info.RootDirectory,
-                    info.FileNameLength,
-                    info.FileName,
-                )
-            };
+        use wdk_sys::{
+            BOOLEAN,
+            FILE_LINK_INFO,
+            FILE_LINK_INFORMATION,
+            FILE_RENAME_INFO,
+            FILE_RENAME_INFORMATION,
+            HANDLE,
+            PFILE_LINK_INFORMATION,
+            PFILE_RENAME_INFORMATION,
+            ULONG,
+            WCHAR,
+        };
 
-        const _FILE_LINK_FIELDS: fn(FILE_LINK_INFO) -> (BOOLEAN, HANDLE, ULONG, [WCHAR; 1]) =
-            |info| {
-                (
-                    info.ReplaceIfExists,
-                    info.RootDirectory,
-                    info.FileNameLength,
-                    info.FileName,
-                )
-            };
+        // The aliases are the generated types, not look-alikes: a pointer to
+        // one is the generated pointer type, and converts with no cast.
+        const _RENAME_IS_GENERATED: fn(*mut FILE_RENAME_INFO) -> PFILE_RENAME_INFORMATION =
+            |info| info;
+        const _LINK_IS_GENERATED: fn(*mut FILE_LINK_INFO) -> PFILE_LINK_INFORMATION = |info| info;
+        const _RENAME_SAME_TYPE: fn(FILE_RENAME_INFO) -> FILE_RENAME_INFORMATION = |info| info;
+        const _LINK_SAME_TYPE: fn(FILE_LINK_INFO) -> FILE_LINK_INFORMATION = |info| info;
 
-        // Validate reasonable sizes (at least the fixed fields)
+        // Both union members are reachable, with the header's types.
+        const _FILE_RENAME_FLAGS: fn(FILE_RENAME_INFO) -> (BOOLEAN, ULONG) = |info| {
+            (
+                // SAFETY: every bit pattern is a valid `BOOLEAN`
+                unsafe { info.__bindgen_anon_1.ReplaceIfExists },
+                // SAFETY: every bit pattern is a valid `ULONG`
+                unsafe { info.__bindgen_anon_1.Flags },
+            )
+        };
+        const _FILE_LINK_FLAGS: fn(FILE_LINK_INFO) -> (BOOLEAN, ULONG) = |info| {
+            (
+                // SAFETY: every bit pattern is a valid `BOOLEAN`
+                unsafe { info.__bindgen_anon_1.ReplaceIfExists },
+                // SAFETY: every bit pattern is a valid `ULONG`
+                unsafe { info.__bindgen_anon_1.Flags },
+            )
+        };
+
+        // So are the fields after the union.
+        const _FILE_RENAME_FIELDS: fn(FILE_RENAME_INFO) -> (HANDLE, ULONG, [WCHAR; 1]) =
+            |info| (info.RootDirectory, info.FileNameLength, info.FileName);
+        const _FILE_LINK_FIELDS: fn(FILE_LINK_INFO) -> (HANDLE, ULONG, [WCHAR; 1]) =
+            |info| (info.RootDirectory, info.FileNameLength, info.FileName);
+
+        // The flags word is the first four bytes, and `RootDirectory` follows
+        // at pointer alignment.
+        assert!(offset_of!(FILE_RENAME_INFO, __bindgen_anon_1) == 0);
+        assert!(offset_of!(FILE_LINK_INFO, __bindgen_anon_1) == 0);
+        assert!(offset_of!(FILE_RENAME_INFO, RootDirectory) == size_of::<HANDLE>());
+        assert!(offset_of!(FILE_LINK_INFO, RootDirectory) == size_of::<HANDLE>());
         assert!(
-            size_of::<FILE_RENAME_INFO>()
-                >= size_of::<BOOLEAN>() + size_of::<HANDLE>() + size_of::<ULONG>()
+            offset_of!(FILE_RENAME_INFO, FileNameLength)
+                == offset_of!(FILE_RENAME_INFO, RootDirectory) + size_of::<HANDLE>()
         );
         assert!(
-            size_of::<FILE_LINK_INFO>()
-                >= size_of::<BOOLEAN>() + size_of::<HANDLE>() + size_of::<ULONG>()
+            offset_of!(FILE_LINK_INFO, FileNameLength)
+                == offset_of!(FILE_LINK_INFO, RootDirectory) + size_of::<HANDLE>()
         );
+
+        // Writing `Flags` initializes the whole word, which is what the `Ex`
+        // classes need. `ReplaceIfExists` aliases its first byte.
+        let mut rename: FILE_RENAME_INFO =
+            // SAFETY: an all-zero `FILE_RENAME_INFORMATION` is valid: its
+            // fields are integers, a null handle and a `WCHAR` array
+            unsafe { core::mem::zeroed() };
+        rename.__bindgen_anon_1.Flags = 0x0000_0041;
+        // SAFETY: `Flags` was just written, so all four bytes are initialized
+        assert!(unsafe { rename.__bindgen_anon_1.Flags } == 0x0000_0041);
+        // SAFETY: as above, and every bit pattern is a valid `BOOLEAN`
+        assert!(unsafe { rename.__bindgen_anon_1.ReplaceIfExists } == 0x41);
     }
 
     /// FltGetDestinationFileNameInformation resolves rename/link destination
